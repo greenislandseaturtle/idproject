@@ -5,21 +5,50 @@
   T.renderHeader({ active: '綠島海龜模型資料庫', title: '綠島海龜模型資料庫', sub: '', researcher: true });
 
   let individuals = [], current = null, cfg = { locations: ['石朗', '大白沙', '柴口', '公館', '溫泉'], species: ['綠蠵龜', '玳瑁', '無法判斷'], other: '其他' }, syncTimer = null;
+  // 全都不公開的個體，清單縮圖要由伺服器抓：先顯示清單，再分批補（每批數量＝Code.gs CONFIG.ADMIN_THUMB_BATCH）
+  const THUMB_BATCH = 20;
+  const thumbCache = Object.create(null);  // FileID → data URI（'' 表示抓不到，不再重抓）
+  let thumbSlots = {}, thumbGen = 0;
 
   async function loadList() {
-    try { individuals = await api('admin_individuals'); renderList(); }
+    try { individuals = await api('admin_individuals'); renderList(); loadPendingThumbs(); }
     catch (e) { $('#indList').innerHTML = '<div class="empty">' + esc(errMsg(e.message)) + '</div>'; }
   }
+  function listThumb(i) { return i.thumb || (i.thumbFileId && thumbCache[i.thumbFileId]) || ''; }
   function renderList() {
     const q = $('#search').value.trim().toUpperCase();
     const box = $('#indList'); box.innerHTML = '';
+    thumbSlots = {};
     const list = individuals.filter(function (i) { return !q || i.id.indexOf(q) !== -1 || (i.nickname || '').toUpperCase().indexOf(q) !== -1; });
     if (!list.length) { box.innerHTML = '<div class="empty">沒有個體</div>'; return; }
     list.forEach(function (i) {
-      const item = el('<div class="db-item ' + (current && current.id === i.id ? 'on' : '') + '"><div class="dthumb">' + (i.thumb ? '<img src="' + esc(i.thumb) + '">' : '') + '</div><div style="flex:1;min-width:0"><div style="font-weight:700"><span class="num">' + esc(i.id) + '</span>' + (i.nickname ? '（' + esc(i.nickname) + '）' : '') + '</div><div style="font-size:11px;opacity:.8">' + esc(i.species || '物種未定') + '・左 ' + i.left + '／右 ' + i.right + '・已納入 ' + i.inIndex + '</div></div></div>');
+      const item = el('<div class="db-item ' + (current && current.id === i.id ? 'on' : '') + '"><div class="dthumb"></div><div style="flex:1;min-width:0"><div style="font-weight:700"><span class="num">' + esc(i.id) + '</span>' + (i.nickname ? '（' + esc(i.nickname) + '）' : '') + '</div><div style="font-size:11px;opacity:.8">' + esc(i.species || '物種未定') + '・左 ' + i.left + '／右 ' + i.right + '・已納入 ' + i.inIndex + '</div></div></div>');
+      const slot = $('.dthumb', item);
+      slot.appendChild(imgBox(listThumb(i), i.id, '', 'width:100%;height:100%'));
+      thumbSlots[i.id] = slot;
       item.addEventListener('click', function () { openIndividual(i.id); });
       box.appendChild(item);
     });
+  }
+  async function loadPendingThumbs() {
+    const gen = ++thumbGen;
+    const seen = Object.create(null);
+    const pending = [];
+    individuals.forEach(function (i) {
+      const fid = i.thumb ? '' : i.thumbFileId;
+      if (fid && !(fid in thumbCache) && !seen[fid]) { seen[fid] = true; pending.push(fid); }
+    });
+    for (let k = 0; k < pending.length; k += THUMB_BATCH) {
+      let got;
+      try { got = await api('admin_individual_thumbs', { fileIds: pending.slice(k, k + THUMB_BATCH) }); }
+      catch (e) { return; }  // 失敗就保留佔位圖，下次重新載入清單再補
+      Object.keys(got).forEach(function (fid) { thumbCache[fid] = got[fid]; });
+      if (gen !== thumbGen) return;  // 清單已重新載入，改由新的那一輪接手
+      individuals.forEach(function (i) {
+        const slot = thumbSlots[i.id];
+        if (slot && !i.thumb && i.thumbFileId && got[i.thumbFileId]) slot.replaceChildren(imgBox(got[i.thumbFileId], i.id, '', 'width:100%;height:100%'));
+      });
+    }
   }
   $('#search').addEventListener('input', renderList);
   $('#createBtn').addEventListener('click', createDialog);

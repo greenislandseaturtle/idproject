@@ -32,6 +32,7 @@ const CONFIG = {
   GLOBAL_UPLOAD_LIMIT_PER_HOUR: 40,      // 全站每小時上傳批次數
   GLOBAL_ANON_LIMIT_PER_HOUR: 30,        // 全站每小時未登入比對次數
   GLOBAL_READ_LIMIT_PER_HOUR: 600,       // 全站每小時公開查詢次數
+  ADMIN_THUMB_BATCH: 20,                 // 模型資料庫清單每次補幾張不公開縮圖（前端 database.js THUMB_BATCH 要一致）
   LOCATIONS: ['石朗', '大白沙', '柴口', '公館', '溫泉'],
   SPECIES: ['綠蠵龜', '玳瑁', '無法判斷'],
   OTHER: '其他',
@@ -521,6 +522,7 @@ function handleAdmin_(action, body, user) {
       case 'admin_review': return locked_(function () { return reviewGroup_(body, user); });
       case 'admin_recompare': return recompareGroup_(body, user);
       case 'admin_individuals': return ok_(listIndividualsAdmin_());
+      case 'admin_individual_thumbs': return individualThumbsAdmin_(body);
       case 'admin_individual_photos': return ok_(getIndividualPhotosAdmin_(body.individualId));
       case 'admin_set_index': return locked_(function () { return setIndexFlag_(body, user); });
       case 'admin_delete_photo': return deletePhotoAdmin_(body, user);
@@ -1267,24 +1269,44 @@ function listIndividualsAdmin_() {
   const stats = {};
   rec.rows.forEach(function (r) {
     if (r.status !== STATUS.DONE || !r.individual) return;
-    if (!stats[r.individual]) stats[r.individual] = { left: 0, right: 0, inIndex: 0, locations: {}, thumbFile: '' };
+    if (!stats[r.individual]) stats[r.individual] = { left: 0, right: 0, inIndex: 0, locations: {}, pubFile: '', privFile: '' };
     const s = stats[r.individual];
     if (r.side === 'left') s.left++; else if (r.side === 'right') s.right++;
     if (r.inIndex) s.inIndex++;
     if (r.location) s.locations[r.location] = true;
-    if (!s.thumbFile) s.thumbFile = r.fileId;
+    if (r.fileId) {
+      if (r.isPublic) { if (!s.pubFile) s.pubFile = r.fileId; }
+      else if (!s.privFile) s.privFile = r.fileId;
+    }
   });
   const ids = Object.keys(ind.map);
   Object.keys(stats).forEach(function (id) { if (ids.indexOf(id) === -1) ids.push(id); });
+  // 縮圖不在這裡由伺服器抓（每個體一次 Drive 呼叫，個體一多會超過 6 分鐘上限）：
+  // 有公開照片就給公開縮圖網址由瀏覽器直接取；全都不公開只回 FileID，前端再分批呼叫 admin_individual_thumbs
   return ids.sort().map(function (id) {
     const info = ind.map[id] || {};
-    const s = stats[id] || { left: 0, right: 0, inIndex: 0, locations: {}, thumbFile: '' };
+    const s = stats[id] || { left: 0, right: 0, inIndex: 0, locations: {}, pubFile: '', privFile: '' };
     return {
       id: id, nickname: info.nickname || '', species: info.species || '', notes: info.notes || '',
       left: s.left, right: s.right, inIndex: s.inIndex, locations: Object.keys(s.locations),
-      thumb: s.thumbFile ? inlineThumb_(s.thumbFile) : ''
+      thumb: s.pubFile ? publicThumbUrl_(s.pubFile, 200) : '',
+      thumbFileId: s.pubFile ? '' : s.privFile
     };
   });
+}
+
+/** 模型資料庫清單分批補不公開縮圖。只接受「完成」紀錄裡的 FileID，不讓這個 API 被拿來讀帳號裡任意 Drive 檔。 */
+function individualThumbsAdmin_(body) {
+  const ids = body && body.fileIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > CONFIG.ADMIN_THUMB_BATCH) return fail_('invalid_input');
+  const allowed = Object.create(null);
+  readRecords_().rows.forEach(function (r) { if (r.status === STATUS.DONE && r.fileId) allowed[r.fileId] = true; });
+  const out = {};
+  ids.forEach(function (raw) {
+    const id = String(raw);
+    if (allowed[id] && !Object.prototype.hasOwnProperty.call(out, id)) out[id] = inlineThumb_(id);
+  });
+  return ok_(out);
 }
 function getIndividualPhotosAdmin_(individualId) {
   const id = normalizeIndividualId_(individualId);
