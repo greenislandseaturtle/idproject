@@ -47,16 +47,19 @@
     try { p = await api('admin_sheet_sync_preview'); }
     catch (e) { body.innerHTML = '<div class="empty">' + esc(errMsg(e.message)) + '</div>'; return; }
     const s = p.summary;
-    const changes = p.items.length + s.removes + s.creates;
+    const changes = p.items.length + s.removes + s.creates + (s.folders || 0) + (s.imports || 0);
     const stat = function (k, v, warn) { return '<div class="paper" style="padding:10px 14px;min-width:110px"><div style="font-size:11px;color:var(--muted)">' + k + '</div><div class="num" style="font-size:22px;font-weight:700;color:' + (warn && v ? 'var(--coral)' : 'var(--navy)') + '">' + v + '</div></div>'; };
     const section = function (title, rows) { return rows ? '<div><div style="font-weight:700;color:var(--navy);margin-bottom:6px">' + title + '</div><div style="max-height:220px;overflow:auto;border:1px solid var(--blue5)">' + rows + '</div></div>' : ''; };
     const line = function (html) { return '<div style="padding:6px 10px;border-bottom:1px solid var(--blue5)">' + html + '</div>'; };
     const who = function (x) { return '第 <span class="num">' + x.row + '</span> 列・<span class="num">' + esc(x.individual || '—') + '</span>' + (x.side ? '・' + esc(x.side) : '') + (x.date ? '・<span class="num">' + esc(x.date) + '</span>' : ''); };
     body.innerHTML =
-      '<div style="color:var(--muted);line-height:1.7">只處理狀態為「完成」的列；物種以「個體清單」為準。套用後會自動開始「更新比對資料」，同步「納入比對索引」與編號／側別／物種的變更。</div>' +
-      '<div style="display:flex;gap:10px;flex-wrap:wrap">' + stat('搬移＋改名', s.move) + stat('改名', s.rename) + stat('改分享權限', s.share) + stat('修正物種', s.species) + stat('新建個體', s.creates) + stat('刪除列（照片不存在）', s.removes, true) + stat('錯誤（跳過）', s.errors, true) + stat('Drive 多出的照片', s.orphans, true) + '</div>' +
+      '<div style="color:var(--muted);line-height:1.7">只處理狀態為「完成」的列；物種以「個體清單」為準。「個體清單」的每個個體會補齊 Drive「資料庫/編號/」與左右側資料夾；直接放進左右側資料夾、檔名為「編號_側_日期_序號」的照片會匯入成完成紀錄（地點留空、公開、納入比對索引）。套用後會自動開始「更新比對資料」，同步「納入比對索引」與編號／側別／物種的變更。</div>' +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap">' + stat('搬移＋改名', s.move) + stat('改名', s.rename) + stat('改分享權限', s.share) + stat('修正物種', s.species) + stat('新建個體', s.creates) + stat('建立個體資料夾', s.folders || 0) + stat('匯入 Drive 照片', s.imports || 0) + stat('無法匯入的照片', s.importErrors || 0, true) +stat('刪除列（照片不存在）', s.removes, true) + stat('錯誤（跳過）', s.errors, true) + stat('Drive 多出的照片', s.orphans, true) + '</div>' +
       section('將修正的照片', p.items.map(function (x) { return line(who(x) + '：' + x.actions.map(function (a) { return esc(SYNC_LABEL[a.type] + (a.to ? '→' + a.to : '')); }).join('、')); }).join('')) +
       section('新建個體', p.creates.map(function (c) { return line('<span class="num">' + esc(c.id) + '</span>・' + esc(c.species || '物種未填')); }).join('')) +
+      section('將匯入的 Drive 照片（地點留空，請之後到 Sheet 補）', (p.imports || []).map(function (x) { return line(esc(x.folder) + '/<a href="' + esc(x.url) + '" target="_blank" rel="noopener">' + esc(x.name) + '</a>' + (x.newName !== x.name ? ' → <span class="num">' + esc(x.newName) + '</span>' : '')); }).join('')) +
+      section('無法匯入的 Drive 照片（請修正檔名或位置後再同步）', (p.importErrors || []).map(function (x) { return line(esc(x.folder) + '/<a href="' + esc(x.url) + '" target="_blank" rel="noopener">' + esc(x.name) + '</a>：<span style="color:var(--coral)">' + esc(x.error) + '</span>'); }).join('')) +
+      section('將建立的個體資料夾（個體清單有、Drive 缺）',(p.folders || []).map(function (f) { return line('<span class="num">' + esc(f.id) + '</span>：' + f.missing.map(function (n) { return '<span class="num">' + esc(n) + '</span>'; }).join('、')); }).join('')) +
       section('將刪除的列（Drive 已找不到照片，內容會備份到「異動紀錄」）', p.removes.map(function (x) { return line(who(x)); }).join('')) +
       section('錯誤（這些列不會處理，請到 Sheet 修正）', p.errors.map(function (x) { return line(who(x) + '：<span style="color:var(--coral)">' + esc(x.error) + '</span>'); }).join('')) +
       section('Drive 有照片但 Sheet 沒有紀錄（僅列出，不處理）', p.orphans.map(function (o) { return line(esc(o.folder) + '/<a href="' + esc(o.url) + '" target="_blank" rel="noopener">' + esc(o.name) + '</a>'); }).join('')) +
@@ -69,7 +72,7 @@
       try {
         const r = await api('admin_sheet_sync_apply', { fingerprint: p.fingerprint });
         const d = r.done;
-        toast('同步完成：搬移 ' + d.move + '、改名 ' + d.rename + '、權限 ' + d.share + '、物種 ' + d.species + '、刪除列 ' + d.removes + (d.failed ? '、失敗 ' + d.failed : '') + (r.remaining ? '；尚有 ' + r.remaining + ' 項未完成，請再按一次同步' : ''), !!(d.failed || r.remaining));
+        toast('同步完成：搬移 ' + d.move + '、改名 ' + d.rename + '、權限 ' + d.share + '、物種 ' + d.species + '、資料夾 ' + (d.folders || 0) + '、匯入 ' + (d.imports || 0) +'、刪除列 ' + d.removes + (d.failed ? '、失敗 ' + d.failed : '') + (r.remaining ? '；尚有 ' + r.remaining + ' 項未完成，請再按一次同步' : ''), !!(d.failed || r.remaining));
         m.close(); loadStats(); loadPending();
       } catch (e) {
         toast(errMsg(e.message), true);

@@ -42,7 +42,8 @@
       const b = this; b.disabled = true; b.innerHTML = '<span class="spinner"></span> 建立中…';
       try {
         const r = await api('admin_create_individual', { individualId: id, nickname: $('#cnick', body).value.trim(), species: s.value, customSpecies: s.custom });
-        toast('已新增個體 ' + r.id); m.close();
+        if (r.folders === false) toast('已新增個體 ' + r.id + '，但 Drive 資料夾建立失敗，請到儀表板按「依 Sheet 同步」補建', true);
+        else toast('已新增個體 ' + r.id); m.close();
         $('#search').value = '';
         await loadList(); openIndividual(r.id);
       } catch (e) { toast(errMsg(e.message), true); b.disabled = false; b.textContent = '建立'; }

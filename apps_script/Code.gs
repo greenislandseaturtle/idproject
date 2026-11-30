@@ -23,6 +23,7 @@ const CONFIG = {
   CLOUD_RUN_URL: 'https://turtle-api-841875653967.asia-east1.run.app',
   RESEARCHER_EMAILS: ['greenislandseaturtle@tourlearning089.com'],  // 備援；實際名單在指令碼屬性 RESEARCHER_EMAILS
   MAX_FILE_SIZE_MB: 10,
+  IMPORT_MAX_MB: 15,                     // 同步匯入 Drive 照片的上限＝Cloud Run 下載上限（api/drive.py MAX_DOWNLOAD_BYTES）
   ALLOWED_MIME_TYPES: ['image/jpeg', 'image/png', 'image/heic', 'image/heif'],
   MAX_PHOTOS_PER_UPLOAD: 12,
   MAX_GROUPS_PER_UPLOAD: 6,
@@ -204,6 +205,25 @@ function reportMonthFolder_(date) {
   const y = getOrCreateChildFolder_(folderId_('REPORTS'), fmt_(date, 'yyyy'));
   return getOrCreateChildFolder_(y.getId(), fmt_(date, 'yyyy-MM'));
 }
+/** 資料庫/{編號}/ 與 {編號}_L、{編號}_R；已存在就沿用（入庫時 completeGroup_ 也是找同名資料夾）。 */
+function ensureIndividualFolders_(id) {
+  const indFolder = getOrCreateChildFolder_(folderId_('DATABASE'), id);
+  getOrCreateChildFolder_(indFolder.getId(), id + '_L');
+  getOrCreateChildFolder_(indFolder.getId(), id + '_R');
+}
+/** 資料庫/ 底下的個體資料夾與其子資料夾名稱：{ 資料夾名: { 子資料夾名: true } } */
+function scanIndividualFolders_(dbRootId) {
+  const out = {};
+  const it = DriveApp.getFolderById(dbRootId).getFolders();
+  while (it.hasNext()) {
+    const f = it.next();
+    if (f.isTrashed()) continue;
+    const subs = {}, sit = f.getFolders();
+    while (sit.hasNext()) { const s = sit.next(); if (!s.isTrashed()) subs[s.getName()] = true; }
+    if (!out[f.getName()]) out[f.getName()] = subs;
+  }
+  return out;
+}
 function getFileParentId_(fileId) {
   try {
     const parents = DriveApp.getFileById(fileId).getParents();
@@ -215,11 +235,13 @@ function moveFile_(fileId, targetFolderId) {
   file.moveTo(DriveApp.getFolderById(targetFolderId));
   return file;
 }
-function cleanupEmptyAncestors_(folderId, stopAtRootId) {
+/** 往上把空資料夾丟垃圾桶；keepNames 裡的資料夾名（個體清單內個體的資料夾）即使空了也保留。 */
+function cleanupEmptyAncestors_(folderId, stopAtRootId, keepNames) {
   let curId = folderId, safety = 6;
   while (curId && curId !== stopAtRootId && safety-- > 0) {
     let folder;
     try { folder = DriveApp.getFolderById(curId); } catch (e) { break; }
+    if (keepNames && keepNames[folder.getName()]) break;
     if (folder.getFiles().hasNext() || folder.getFolders().hasNext()) break;
     const parents = folder.getParents();
     if (!parents.hasNext()) break;
@@ -1202,7 +1224,10 @@ function createIndividual_(body, user) {
     if (ind.map[id] || usedInRecords) return fail_('individual_exists');
     ind.sh.appendRow([id, nickname, species, '', new Date()]);
     logAudit_(user.email, '', '新增個體 ' + id, '', JSON.stringify({ nickname: nickname, species: species }));
-    return ok_({ id: id, nickname: nickname, species: species });
+    // 資料夾建立失敗不擋個體建立：之後按「依 Sheet 同步」會補建
+    let folders = true;
+    try { ensureIndividualFolders_(id); } catch (err) { folders = false; logError_('ensureIndividualFolders ' + id, err); }
+    return ok_({ id: id, nickname: nickname, species: species, folders: folders });
   } finally { lock.releaseLock(); }
 }
 function updateIndividual_(body, user) {
@@ -1334,17 +1359,67 @@ function buildSheetSyncPlan_() {
     if (actions.length) items.push(Object.assign(label, { individual: id, lr: lr, actions: actions, _info: info, _r: r }));
   });
 
-  const orphans = Object.keys(files).filter(function (fid) { return !referenced[fid]; }).map(function (fid) {
+  // 沒有紀錄的照片：在 資料庫/{編號}/{編號}_L|R/ 裡的視為「直接上傳到 Drive」，檢查通過就匯入；其他位置只列出
+  const imports = [], importErrors = [], orphans = [];
+  const today = fmt_(new Date(), 'yyyyMMdd');
+  Object.keys(files).forEach(function (fid) {
+    if (referenced[fid]) return;
     const f = files[fid];
-    return { fileId: fid, name: f.name, folder: CONFIG.FOLDERS[f.tree === 'db' ? 'DATABASE' : 'REPORTS'] + (f.chain.length ? '/' + f.chain.join('/') : ''), url: fileViewUrl_(fid) };
+    const entry = { fileId: fid, name: f.name, folder: CONFIG.FOLDERS[f.tree === 'db' ? 'DATABASE' : 'REPORTS'] + (f.chain.length ? '/' + f.chain.join('/') : ''), url: fileViewUrl_(fid) };
+    if (f.tree !== 'db' || f.chain.length !== 2) { orphans.push(entry); return; }
+    const res = importCheck_(f, ind.map, creates, today);
+    if (typeof res === 'string') importErrors.push(Object.assign(entry, { error: res }));
+    else imports.push(Object.assign(entry, res));
   });
 
   const createList = Object.keys(creates).map(function (k) { return creates[k]; });
+
+  // 個體清單（含本次將新建）的每個個體都要有 資料庫/{編號}/ 與 _L、_R
+  const dbFolders = scanIndividualFolders_(dbRoot);
+  const folders = [], keepNames = {};
+  Object.keys(ind.map).concat(Object.keys(creates)).forEach(function (raw) {
+    const id = normalizeIndividualId_(raw);
+    if (!id) {
+      errors.push({ row: ind.map[raw] ? ind.map[raw].row : '', individual: raw, error: '「個體清單」的編號格式錯誤，未建立資料夾' });
+      return;
+    }
+    keepNames[id] = keepNames[id + '_L'] = keepNames[id + '_R'] = true;
+    const subs = dbFolders[id];
+    const missing = (subs ? [] : [id]).concat(['_L', '_R'].filter(function (s) { return !subs || !subs[id + s]; }).map(function (s) { return id + s; }));
+    if (missing.length) folders.push({ id: id, missing: missing });
+  });
+
   const strip = function (it) { return { row: it.row, fileId: it.fileId, individual: it.individual, side: it.side, date: it.date, actions: it.actions }; };
   const fingerprint = sha256Hex_(JSON.stringify({
-    items: items.map(strip), removes: removes.map(function (x) { return x.fileId; }), creates: createList
+    items: items.map(strip), removes: removes.map(function (x) { return x.fileId; }), creates: createList, folders: folders,
+    imports: imports.map(function (x) { return [x.fileId, x.newName]; })
   }));
-  return { items: items, errors: errors, removes: removes, creates: createList, orphans: orphans, fingerprint: fingerprint, strip: strip, roots: { db: dbRoot, reports: reportsRoot } };
+  return { items: items, errors: errors, removes: removes, creates: createList, folders: folders, keepNames: keepNames, imports: imports, importErrors: importErrors, orphans: orphans, fingerprint: fingerprint, strip: strip, roots: { db: dbRoot, reports: reportsRoot } };
+}
+/** 資料庫/{編號}/{編號}_L|R/ 裡沒有紀錄的照片能否匯入：可以回傳匯入資訊，不行回傳原因。 */
+function importCheck_(f, indMap, creates, today) {
+  const id = normalizeIndividualId_(f.chain[0]);
+  if (!id || f.chain[0] !== id) return '個體資料夾名稱需為大寫編號';
+  if (!indMap[id] && !creates[id]) return '「個體清單」沒有這個編號';
+  const sm = f.chain[1].match(/_(L|R)$/);
+  if (!sm || f.chain[1] !== id + '_' + sm[1]) return '側別資料夾名稱需為「' + id + '_L」或「' + id + '_R」';
+  const lr = sm[1];
+  const m = f.name.match(/^(.+)_(L|R)_(\d{8})_(\d+)\.([A-Za-z0-9]+)$/i);
+  if (!m) return '檔名需為「編號_側_日期_序號.副檔名」，例如 ' + id + '_' + lr + '_20261130_01.jpg';
+  if (m[1].toUpperCase() !== id) return '檔名編號與資料夾（' + id + '）不符';
+  if (m[2].toUpperCase() !== lr) return '檔名側別（' + m[2].toUpperCase() + '）與資料夾（' + lr + '）不符';
+  const ymd = m[3], y = +ymd.slice(0, 4), mo = +ymd.slice(4, 6), d = +ymd.slice(6, 8);
+  const dt = new Date(y, mo - 1, d);
+  if (y < 1980 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return '檔名日期不合法';
+  if (ymd > today) return '檔名日期在未來';
+  if (CONFIG.ALLOWED_MIME_TYPES.indexOf(f.file.getMimeType()) === -1) return '不是支援的圖片格式（JPG／PNG／HEIC）';
+  if (f.file.getSize() > CONFIG.IMPORT_MAX_MB * 1024 * 1024) return '檔案超過 ' + CONFIG.IMPORT_MAX_MB + 'MB（比對服務下載上限），請縮小後重傳';
+  const info = indMap[id] || creates[id];
+  return {
+    individual: id, lr: lr, side: lr === 'L' ? '左' : '右', species: info.species || '',
+    date: ymd.slice(0, 4) + '-' + ymd.slice(4, 6) + '-' + ymd.slice(6),
+    newName: id + '_' + lr + '_' + ymd + '_' + String(parseInt(m[4], 10)).padStart(2, '0') + '.' + m[5].toLowerCase()
+  };
 }
 
 function sheetSyncPreview_() {
@@ -1354,11 +1429,15 @@ function sheetSyncPreview_() {
     fingerprint: plan.fingerprint,
     summary: {
       move: count('move'), rename: count('rename'), share: count('share'), species: count('species'),
-      removes: plan.removes.length, creates: plan.creates.length, errors: plan.errors.length, orphans: plan.orphans.length
+      removes: plan.removes.length, creates: plan.creates.length, folders: plan.folders.length, errors: plan.errors.length, orphans: plan.orphans.length,
+      imports: plan.imports.length, importErrors: plan.importErrors.length
     },
+    imports: plan.imports.slice(0, 300).map(function (x) { return { folder: x.folder, name: x.name, newName: x.newName, url: x.url }; }),
+    importErrors: plan.importErrors.slice(0, 300),
     items: plan.items.slice(0, 300).map(plan.strip),
     removes: plan.removes.slice(0, 300),
     creates: plan.creates,
+    folders: plan.folders.slice(0, 300),
     errors: plan.errors.slice(0, 300),
     orphans: plan.orphans.slice(0, 300)
   };
@@ -1387,9 +1466,21 @@ function sheetSyncApply_(body, user) {
     const sh = getSheet_(CONFIG.SHEETS.RECORDS);
     const audit = [];
     const now = new Date();
-    const done = { move: 0, rename: 0, share: 0, species: 0, removes: 0, creates: 0, failed: 0 };
+    const done = { move: 0, rename: 0, share: 0, species: 0, removes: 0, creates: 0, folders: 0, imports: 0, failed: 0 };
 
     plan.creates.forEach(function (c) { ensureIndividual_(c.id, c.species, ''); done.creates++; audit.push([now, user.email, '', '同步：建立個體', '', c.id]); });
+
+    let foldersLeft = 0;
+    plan.folders.forEach(function (f) {
+      if (Date.now() - started > TIME_LIMIT_MS) { foldersLeft++; return; }
+      try {
+        ensureIndividualFolders_(f.id); done.folders++;
+        audit.push([now, user.email, '', '同步：建立個體資料夾', '', f.missing.join('、')]);
+      } catch (err) {
+        logError_('ensureIndividualFolders ' + f.id, err); done.failed++;
+        audit.push([now, user.email, '', '同步失敗：建立個體資料夾', f.id, String(err && err.message || err)]);
+      }
+    });
 
     const folderCache = {}, seqCache = {};
     const targetFolder = function (id, lr) {
@@ -1419,7 +1510,7 @@ function sheetSyncApply_(body, user) {
             if (a.type === 'move') info.file.moveTo(folder);
             info.file.setName(newName);
             sh.getRange(r.row, COL.PATH).setValue(CONFIG.FOLDERS.DATABASE + '/' + it.individual + '/' + key);
-            if (a.type === 'move' && info.parentId && info.tree !== 'other') cleanupEmptyAncestors_(info.parentId, plan.roots[info.tree]);
+            if (a.type === 'move' && info.parentId && info.tree !== 'other') cleanupEmptyAncestors_(info.parentId, plan.roots[info.tree], info.tree === 'db' ? plan.keepNames : null);
             done[a.type]++;
           } else if (a.type === 'share') {
             setFilePublic_(r.fileId, r.isPublic); done.share++;
@@ -1432,6 +1523,32 @@ function sheetSyncApply_(body, user) {
       }
       processed++;
     }
+
+    // 直接上傳到 Drive 的照片 → 補寫完成紀錄（使用者決定：地點留空、公開、納入比對索引）
+    let importsLeft = 0;
+    const importRows = [], importGroups = {};
+    plan.imports.forEach(function (im) {
+      if (Date.now() - started > TIME_LIMIT_MS) { importsLeft++; return; }
+      try {
+        const file = DriveApp.getFileById(im.fileId);
+        if (file.getName() !== im.newName) file.setName(im.newName);
+        setFilePublic_(im.fileId, true);
+        if (!importGroups[im.individual]) importGroups[im.individual] = fmt_(now, 'yyyyMMddHHmmss') + '_' + randomToken_(4) + '_匯入';
+        const row = new Array(LAST_COL).fill('');
+        row[COL.UPLOADED - 1] = now; row[COL.STATUS - 1] = STATUS.DONE; row[COL.SOURCE - 1] = SOURCE.SURVEY;
+        row[COL.USER_NAME - 1] = user.name; row[COL.INDIVIDUAL - 1] = im.individual; row[COL.SIGHT_DATE - 1] = im.date;
+        row[COL.LOCATION - 1] = ''; row[COL.SPECIES - 1] = im.species; row[COL.SIDE - 1] = im.side;
+        row[COL.PUBLIC - 1] = true; row[COL.INDEX - 1] = true; row[COL.PHOTO_URL - 1] = fileViewUrl_(im.fileId);
+        row[COL.GROUP - 1] = importGroups[im.individual]; row[COL.FILE_ID - 1] = im.fileId; row[COL.EMAIL - 1] = user.email;
+        row[COL.PATH - 1] = CONFIG.FOLDERS.DATABASE + '/' + im.individual + '/' + im.individual + '_' + im.lr;
+        importRows.push(row); done.imports++;
+        audit.push([now, user.email, importGroups[im.individual], '同步：匯入 Drive 照片', im.name, im.newName]);
+      } catch (err) {
+        logError_('sheetSync import ' + im.fileId, err); done.failed++;
+        audit.push([now, user.email, '', '同步失敗：匯入 Drive 照片', im.name, String(err && err.message || err)]);
+      }
+    });
+    if (importRows.length) appendRecordRows_(sh, importRows);
 
     // 照片已不存在的列：備份到異動紀錄後刪除。列號以 FileID 重新定位，由下往上刪。
     if (Date.now() - started <= TIME_LIMIT_MS && plan.removes.length) {
@@ -1452,7 +1569,7 @@ function sheetSyncApply_(body, user) {
       ash.getRange(ash.getLastRow() + 1, 1, audit.length, 6).setValues(audit.map(function (a) { return a.map(function (v) { return v instanceof Date ? v : String(v); }); }));
     }
     invalidatePublicCache_();
-    const remaining = plan.items.length - processed + (done.removes < plan.removes.length ? plan.removes.length - done.removes : 0);
+    const remaining = foldersLeft + importsLeft + plan.items.length - processed + (done.removes < plan.removes.length ? plan.removes.length - done.removes : 0);
     startIndexSync_(user);
     return ok_({ done: done, remaining: remaining });
   } finally { lock.releaseLock(); }
