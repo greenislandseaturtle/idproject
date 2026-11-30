@@ -9,7 +9,7 @@
  *        GOOGLE_CLIENT_ID       前端 Google 登入的 OAuth Client ID（驗 idToken audience）
  *        TURNSTILE_SECRET       Cloudflare Turnstile secret（未設定＝略過人機驗證）
  *   3) 執行 initializeSheets() 一次（建分頁與標題、Drive 子資料夾）
- *   4) 執行 installTriggers() 一次（每分鐘 processPendingCompares）
+ *   4) 執行 installTriggers() 一次（每小時保底 compareWatchdog；平時由上傳時建立的一次性排程跑比對）
  *   5) 部署為 Web App：執行身分「我」、存取權限「任何人」
  *
  * 所有請求走 doPost + JSON（Content-Type: text/plain 避開 CORS preflight）。
@@ -423,10 +423,11 @@ function initializeSheets() {
 
 function installTriggers() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === 'processPendingCompares') ScriptApp.deleteTrigger(t);
+    const h = t.getHandlerFunction();
+    if (h === 'processPendingCompares' || h === 'compareWatchdog') ScriptApp.deleteTrigger(t);
   });
-  ScriptApp.newTrigger('processPendingCompares').timeBased().everyMinutes(1).create();
-  return 'installTriggers OK: processPendingCompares 每 1 分鐘';
+  ScriptApp.newTrigger('compareWatchdog').timeBased().everyHours(1).create();
+  return 'installTriggers OK: compareWatchdog 每 1 小時保底（已移除舊的每分鐘 processPendingCompares）';
 }
 
 // ====================== 身分驗證 ======================
@@ -573,6 +574,17 @@ function lastRecordRow_(sh) {
   const ids = sh.getRange(2, COL.FILE_ID, last - 1, 1).getValues();
   for (let i = ids.length - 1; i >= 0; i--) if (ids[i][0] !== '') return i + 2;
   return 1;
+}
+/**
+ * 新增列要先找最後一列，兩筆同時寫會算到同一列互相覆蓋，所以要持 script lock（已持鎖者直接用 appendRecordRows_）。
+ * 等不到鎖（例如依 Sheet 同步正在跑）就把剛建的 Drive 檔丟垃圾桶，回 false 讓使用者稍後再試。
+ */
+function appendRecordRowsLocked_(sh, rowsData, createdFiles) {
+  if (withScriptLock_(60000, function () { appendRecordRows_(sh, rowsData); }).ok) return true;
+  (createdFiles || []).forEach(function (f) {
+    try { f.setTrashed(true); } catch (err) { logError_('trash ' + f.getId(), err); }
+  });
+  return false;
 }
 function appendRecordRows_(sh, rowsData) {
   const start = lastRecordRow_(sh) + 1;
@@ -803,6 +815,7 @@ function uploadReport_(body, user) {
   const sh = getSheet_(CONFIG.SHEETS.RECORDS);
   const rowsData = [];
   const groupIds = [];
+  const created = [];
 
   parsed.groups.forEach(function (g, gi) {
     const groupId = stamp + '_個體' + (gi + 1);
@@ -810,6 +823,7 @@ function uploadReport_(body, user) {
     g.photos.forEach(function (p) {
       const name = fmt_(now, 'yyyyMMdd_HHmmss') + '_' + randomToken_(4) + '_' + sideLR_(p.side) + '.' + extFromMime_(p.mime);
       const file = folder.createFile(Utilities.newBlob(Utilities.base64Decode(p.dataBase64), p.mime, name));
+      created.push(file);
       const row = new Array(LAST_COL).fill('');
       row[COL.UPLOADED - 1] = now;
       row[COL.STATUS - 1] = STATUS.PENDING;
@@ -829,7 +843,9 @@ function uploadReport_(body, user) {
       rowsData.push(row);
     });
   });
-  appendRecordRows_(sh, rowsData);
+  if (!appendRecordRowsLocked_(sh, rowsData, created)) return fail_('busy');
+  // 寫入已 flush 才看 trigger：避免正在跑的那輪讀不到這批、這裡又看到舊 trigger 而不建新的
+  scheduleCompareRun_();
   return ok_({ groupIds: groupIds, source: source, message: '已收到照片，比對進行中，可關閉瀏覽器' });
 }
 
@@ -874,46 +890,150 @@ function groupSummary_(gid, rows, indMap, sampleMap, withPhotos) {
 }
 
 // ====================== 後台比對 trigger ======================
-function processPendingCompares() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+// 觸發條件每日總執行時間有上限（gmail.com 帳號 90 分鐘），每分鐘輪詢光讀 Sheet 就吃掉一半以上。
+// 改成有工作才建一次性 trigger（上傳時、本輪沒做完時）；compareWatchdog 每小時保底，
+// 接手 trigger 建立失敗或執行被強制中斷而漏掉的群組。
+function scheduleCompareRun_() {
   try {
+    const exists = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'processPendingCompares'; });
+    if (!exists) ScriptApp.newTrigger('processPendingCompares').timeBased().after(60 * 1000).create();
+  } catch (err) { logError_('scheduleCompareRun_', err); }
+}
+
+function compareWatchdog() { processPendingCompares(); }
+
+const COMPARE_STUCK_MS = 15 * 60 * 1000;   // 單次執行最長 6 分鐘，「比對中」超過 15 分鐘必定是執行被強制中斷
+const COMPARE_MAX_TRIES = 2;               // 連續中斷 2 次改標比對失敗交給研究員，避免每小時重跑同一組耗額度
+
+/**
+ * 只在讀寫 Sheet 時短暫持 script lock，呼叫 Cloud Run 時不持鎖，上傳寫入才不用等好幾分鐘。
+ * 群組以「待比對 → 比對中」認領，兩個執行同時跑也不會比同一組；寫回前依 FileID 重新定位列號。
+ */
+function processPendingCompares() {
+  // 先刪再讀表：在這之後才上傳的群組，上傳端看不到既有 trigger 會自己建新的，不會漏
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'processPendingCompares') ScriptApp.deleteTrigger(t);
+  });
+  const sh = getSheet_(CONFIG.SHEETS.RECORDS);
+  const listed = withScriptLock_(10000, function () {
     const rec = readRecords_();
     const byGroup = groupRows_(rec.rows);
-    const pendingGroups = Object.keys(byGroup).filter(function (gid) {
+    recoverStuckCompares_(sh, byGroup);
+    return Object.keys(byGroup).filter(function (gid) {
       return byGroup[gid].every(function (r) { return r.status === STATUS.PENDING; });
-    });
-    if (pendingGroups.length === 0) return;
-    const start = Date.now();
-    const TIME_LIMIT_MS = 4 * 60 * 1000;
-    let done = 0;
-    for (let i = 0; i < pendingGroups.length && done < 4; i++) {
-      if (Date.now() - start > TIME_LIMIT_MS) break;
-      runCompareForGroup_(rec.sh, byGroup[pendingGroups[i]], true);
-      done++;
-    }
+    }).map(function (gid) { return byGroup[gid]; });
+  });
+  if (!listed.ok) { scheduleCompareRun_(); return; }
+  const queue = listed.value;
+  const start = Date.now();
+  const TIME_LIMIT_MS = 4 * 60 * 1000;
+  let i = 0;
+  while (i < queue.length && i < 4 && Date.now() - start <= TIME_LIMIT_MS) {
+    const rows = queue[i];
+    const claim = withScriptLock_(10000, function () { return claimGroup_(sh, rows); });
+    if (!claim.ok) break;                 // 鎖被長時間占用（例如依 Sheet 同步），留給下一輪
+    i++;
+    if (!claim.value) continue;           // 讀表後已被刪除或狀態改變
+    let cands = null;
+    try { cands = compareRows_(rows); }
+    catch (err) { logError_('compare ' + rows[0].groupId, err); }
+    // 拿不到鎖寫不回去時維持「比對中」，之後由 recoverStuckCompares_ 改回待比對重跑
+    withScriptLock_(30000, function () { finishGroup_(sh, rows, cands); });
+    if (!cands) break;                    // 其餘留到下一輪（Cloud Run 冷啟動時隔一分鐘再試通常就好）
+  }
+  if (i < queue.length) scheduleCompareRun_();
+}
+
+/** 持 script lock 執行 fn，等不到鎖回 {ok:false}。放鎖前先 flush，下一個拿到鎖的才讀得到剛寫的內容。 */
+function withScriptLock_(waitMs, fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(waitMs)) return { ok: false };
+  try {
+    const value = fn();
+    SpreadsheetApp.flush();
+    return { ok: true, value: value };
   } finally { lock.releaseLock(); }
 }
 
-/** 對一個群組跑比對並回寫候選；keepStatus=false 時進入待選擇。 */
-function runCompareForGroup_(sh, rows, advanceStatus) {
-  const setStatus = function (s) { rows.forEach(function (r) { sh.getRange(r.row, COL.STATUS).setValue(s); }); };
-  if (advanceStatus) { setStatus(STATUS.COMPARING); SpreadsheetApp.flush(); }
-  try {
-    const perPhoto = rows.map(function (r) {
-      const blob = DriveApp.getFileById(r.fileId).getBlob();
-      return { side: r.side, results: crCompare_(blob, r.side, r.species) };
-    });
-    const cands = mergeCandidates_(perPhoto);
-    const cells = [candidateCell_(cands[0]), candidateCell_(cands[1]), candidateCell_(cands[2])];
-    rows.forEach(function (r) { sh.getRange(r.row, COL.CAND1, 1, 3).setValues([cells]); });
-    if (advanceStatus) setStatus(STATUS.AWAITING);
-    return cands;
-  } catch (err) {
-    logError_('runCompareForGroup_ ' + rows[0].groupId, err);
-    if (advanceStatus) setStatus(STATUS.FAILED);
-    throw err;
-  }
+/** 依 FileID 找目前列號與狀態：沒持鎖的期間可能有列被刪除而位移。 */
+function locateRows_(sh, fileIds) {
+  const want = {};
+  fileIds.forEach(function (id) { want[id] = true; });
+  const out = {};
+  const last = sh.getLastRow();
+  if (last < 2) return out;
+  const ids = sh.getRange(2, COL.FILE_ID, last - 1, 1).getValues();
+  const sts = sh.getRange(2, COL.STATUS, last - 1, 1).getValues();
+  ids.forEach(function (v, i) {
+    const id = String(v[0] || '').trim();
+    if (want[id]) out[id] = { row: i + 2, status: String(sts[i][0] || '').trim() };
+  });
+  return out;
+}
+
+// 每組「比對中」的開始時間與第幾次嘗試，存 Script Properties（Sheet 沒有這欄）
+function compareMarkKey_(gid) { return 'CMP_' + sha256Hex_(gid).substring(0, 32); }
+function compareMark_(gid) {
+  try { return JSON.parse(getProp_(compareMarkKey_(gid)) || 'null'); } catch (e) { return null; }
+}
+function clearCompareMark_(gid) { PropertiesService.getScriptProperties().deleteProperty(compareMarkKey_(gid)); }
+
+/** 全組仍是「待比對」才認領：記下開始時間與嘗試次數，改成「比對中」。呼叫端須持 script lock。 */
+function claimGroup_(sh, rows) {
+  const loc = locateRows_(sh, rows.map(function (r) { return r.fileId; }));
+  const ok = rows.every(function (r) { return loc[r.fileId] && loc[r.fileId].status === STATUS.PENDING; });
+  if (!ok) return false;
+  const gid = rows[0].groupId;
+  const prev = compareMark_(gid);
+  setProp_(compareMarkKey_(gid), JSON.stringify({ at: new Date().toISOString(), n: (prev && prev.n || 0) + 1 }));
+  rows.forEach(function (r) { sh.getRange(loc[r.fileId].row, COL.STATUS).setValue(STATUS.COMPARING); });
+  return true;
+}
+
+/** 呼叫 Cloud Run 比對整組照片並合併候選（不碰 Sheet，不需持鎖）。 */
+function compareRows_(rows) {
+  const perPhoto = rows.map(function (r) {
+    const blob = DriveApp.getFileById(r.fileId).getBlob();
+    return { side: r.side, results: crCompare_(blob, r.side, r.species) };
+  });
+  return mergeCandidates_(perPhoto);
+}
+
+/**
+ * 寫回候選並改「待選擇」（cands=null 改「比對失敗」）。只動仍在「比對中」的列：
+ * 比對期間被刪除、或研究員已重新比對的不覆蓋。呼叫端須持 script lock。
+ */
+function finishGroup_(sh, rows, cands) {
+  const loc = locateRows_(sh, rows.map(function (r) { return r.fileId; }));
+  const cells = cands ? [candidateCell_(cands[0]), candidateCell_(cands[1]), candidateCell_(cands[2])] : null;
+  rows.forEach(function (r) {
+    const l = loc[r.fileId];
+    if (!l || l.status !== STATUS.COMPARING) return;
+    if (cells) sh.getRange(l.row, COL.CAND1, 1, 3).setValues([cells]);
+    sh.getRange(l.row, COL.STATUS).setValue(cells ? STATUS.AWAITING : STATUS.FAILED);
+  });
+  clearCompareMark_(rows[0].groupId);
+}
+
+/**
+ * 執行被強制中斷（逾時、每日額度用完）時群組會停在「比對中」，而排程只撿「待比對」。
+ * 超過 COMPARE_STUCK_MS 的改回待比對重跑；已嘗試 COMPARE_MAX_TRIES 次的改比對失敗。
+ * 沒有開始時間紀錄的（改版前就卡住的）視為已中斷。只處理全組都在 待比對／比對中／待選擇 的群組
+ * （中斷在寫回途中會混到待選擇），混到其他狀態的不自動動。呼叫端須持 script lock。
+ */
+function recoverStuckCompares_(sh, byGroup) {
+  const auto = [STATUS.PENDING, STATUS.COMPARING, STATUS.AWAITING];
+  Object.keys(byGroup).forEach(function (gid) {
+    const rows = byGroup[gid];
+    if (!rows.some(function (r) { return r.status === STATUS.COMPARING; })) return;
+    if (!rows.every(function (r) { return auto.indexOf(r.status) !== -1; })) return;
+    const mark = compareMark_(gid);
+    if (mark && Date.now() - new Date(mark.at).getTime() <= COMPARE_STUCK_MS) return;
+    const next = mark && mark.n >= COMPARE_MAX_TRIES ? STATUS.FAILED : STATUS.PENDING;
+    rows.forEach(function (r) { sh.getRange(r.row, COL.STATUS).setValue(next); r.status = next; });
+    if (next === STATUS.FAILED) clearCompareMark_(gid);
+    logAudit_('系統', gid, '比對中斷回收', STATUS.COMPARING, next);
+  });
 }
 
 // ====================== 使用者動作 ======================
@@ -1105,20 +1225,35 @@ function reviewGroup_(body, user) {
   completeGroup_(rec.sh, rows, target, body.includeIndex !== false, sanitizeInput_(body.nickname, 30), user.email);
   return ok_({ status: STATUS.DONE, individual: target });
 }
-/** 重新比對：以最新索引重找前三候選，狀態與已選編號不動。 */
+/** 重新比對：以最新索引重找前三候選，已選編號不動；比對失敗或卡在比對中的改為待選擇。 */
 function recompareGroup_(body, user) {
   const gid = String(body.groupId || '').trim();
   const rec = readRecords_();
   const rows = groupRows_(rec.rows)[gid];
   if (!rows) return fail_('not_found');
   if (rows[0].status === STATUS.DONE) return fail_('invalid_status');
-  try {
-    const wasFailed = rows[0].status === STATUS.FAILED;
-    const cands = runCompareForGroup_(rec.sh, rows, wasFailed);
-    logAudit_(user.email, gid, '重新比對', '', cands.map(function (c) { return c.id; }).join(','));
-    const ind = readIndividuals_();
-    return ok_({ candidates: decorateCandidates_(cands, ind.map, buildSampleMap_(rec.rows)) });
-  } catch (err) { return fail_('compare_failed'); }
+  let cands;
+  try { cands = compareRows_(rows); }
+  catch (err) { logError_('recompare ' + gid, err); return fail_('compare_failed'); }
+  const cells = [candidateCell_(cands[0]), candidateCell_(cands[1]), candidateCell_(cands[2])];
+  const w = withScriptLock_(30000, function () {
+    const loc = locateRows_(rec.sh, rows.map(function (r) { return r.fileId; }));
+    let n = 0;
+    rows.forEach(function (r) {
+      const l = loc[r.fileId];
+      if (!l || l.status === STATUS.DONE) return;
+      rec.sh.getRange(l.row, COL.CAND1, 1, 3).setValues([cells]);
+      if (l.status === STATUS.FAILED || l.status === STATUS.COMPARING) rec.sh.getRange(l.row, COL.STATUS).setValue(STATUS.AWAITING);
+      n++;
+    });
+    if (n) clearCompareMark_(gid);
+    return n;
+  });
+  if (!w.ok) return fail_('busy');
+  if (!w.value) return fail_('not_found');
+  logAudit_(user.email, gid, '重新比對', '', cands.map(function (c) { return c.id; }).join(','));
+  const ind = readIndividuals_();
+  return ok_({ candidates: decorateCandidates_(cands, ind.map, buildSampleMap_(rec.rows)) });
 }
 
 function listIndividualsAdmin_() {
@@ -1268,10 +1403,12 @@ function addPhotosToIndividual_(body, user) {
   const folder = reportMonthFolder_(now);
   const sh = getSheet_(CONFIG.SHEETS.RECORDS);
   const rowsData = [];
+  const created = [];
   photos.forEach(function (p) {
     const side = sideNorm_(p.side);
     const name = fmt_(now, 'yyyyMMdd_HHmmss') + '_' + randomToken_(4) + '_' + sideLR_(side) + '.' + extFromMime_(p.mime);
     const file = folder.createFile(Utilities.newBlob(Utilities.base64Decode(p.dataBase64), p.mime, name));
+    created.push(file);
     const row = new Array(LAST_COL).fill('');
     row[COL.UPLOADED - 1] = now; row[COL.STATUS - 1] = STATUS.AWAITING; row[COL.SOURCE - 1] = SOURCE.SURVEY;
     row[COL.USER_NAME - 1] = user.name; row[COL.SIGHT_DATE - 1] = sightingDate; row[COL.LOCATION - 1] = location;
@@ -1280,8 +1417,7 @@ function addPhotosToIndividual_(body, user) {
     row[COL.EMAIL - 1] = user.email; row[COL.PATH - 1] = CONFIG.FOLDERS.REPORTS;
     rowsData.push(row);
   });
-  appendRecordRows_(sh, rowsData);
-  SpreadsheetApp.flush();
+  if (!appendRecordRowsLocked_(sh, rowsData, created)) return fail_('busy');
   const rows = readRecords_().rows.filter(function (r) { return r.groupId === groupId; });
   completeGroup_(sh, rows, id, body.includeIndex !== false, '', user.email);
   return ok_({ groupId: groupId, individual: id, added: rows.length });
@@ -1637,16 +1773,28 @@ function getIndividualPublic_(individualId) {
  * 與 Cloud Run 索引 manifest 做差集：多的移除、缺的分批加入（Cloud Run 自行從 Drive 下載）、物種變更同步。
  * 單次執行約 4 分鐘上限，未完成則以一次性 trigger 續跑；進度存 Script Property INDEX_SYNC。
  */
+const INDEX_SYNC_STALE_MS = 15 * 60 * 1000;
+const INDEX_STEP_LEASE_MS = 7 * 60 * 1000;
+/** 存進度：去掉 indexSyncStatus_ 讀取時才算的衍生欄位。 */
+function saveIndexSync_(st) {
+  const o = Object.assign({}, st);
+  delete o.stale; delete o.lastUpdatedAt; delete o.indexedPhotos;
+  setProp_('INDEX_SYNC', JSON.stringify(o));
+}
 function startIndexSync_(user) {
   const st = indexSyncStatus_();
-  if (st.running && Date.now() - new Date(st.startedAt).getTime() < 30 * 60 * 1000) return st;
-  setProp_('INDEX_SYNC', JSON.stringify({ running: true, startedAt: new Date().toISOString(), by: user ? user.email : 'trigger', added: 0, removed: 0, remaining: null, error: '' }));
+  if (st.running && !st.stale) return st;
+  const now = new Date().toISOString();
+  setProp_('INDEX_SYNC', JSON.stringify({ running: true, startedAt: now, heartbeatAt: now, by: user ? user.email : 'trigger', added: 0, removed: 0, remaining: null, error: '' }));
   scheduleIndexSyncContinue_(1);
   return indexSyncStatus_();
 }
 function indexSyncStatus_() {
   const raw = getProp_('INDEX_SYNC');
   const st = raw ? JSON.parse(raw) : { running: false };
+  // 被強制中斷（6 分鐘逾時、每日觸發條件額度用完）時 catch 不會執行，running 會一直是 true；
+  // 超過 15 分鐘沒有心跳就視為中斷，前端恢復按鈕讓研究員重新開始（依差集續做，不會重複加入）
+  st.stale = !!st.running && Date.now() - new Date(st.heartbeatAt || st.startedAt).getTime() > INDEX_SYNC_STALE_MS;
   st.lastUpdatedAt = getProp_('INDEX_LAST_UPDATED') || '';
   st.indexedPhotos = parseInt(getProp_('INDEX_PHOTO_COUNT') || '0', 10);
   return st;
@@ -1661,12 +1809,21 @@ function indexSyncStep() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'indexSyncStep') ScriptApp.deleteTrigger(t);
   });
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) { scheduleIndexSyncContinue_(1); return; }
+  // 呼叫 Cloud Run 期間不持 script lock（會擋住上傳寫入），改用租約 stepAt 防止兩個 step 同時跑；
+  // 鎖只用來原子地檢查並取得租約。租約超過單次執行上限 6 分鐘就視為上一個 step 已結束或被中斷。
+  const lease = withScriptLock_(10000, function () {
+    const cur = indexSyncStatus_();
+    if (cur.stepAt && Date.now() - new Date(cur.stepAt).getTime() < INDEX_STEP_LEASE_MS) return null;
+    cur.stepAt = cur.heartbeatAt = new Date().toISOString();
+    saveIndexSync_(cur);
+    return cur;
+  });
+  if (!lease.ok || !lease.value) { scheduleIndexSyncContinue_(1); return; }
+  const st = lease.value;
   const start = Date.now();
   const TIME_LIMIT_MS = 4 * 60 * 1000;
   const BATCH = 8;
-  const st = indexSyncStatus_();
+  const beat = function () { st.heartbeatAt = new Date().toISOString(); saveIndexSync_(st); };
   try {
     const rec = readRecords_();
     const ind = readIndividuals_();
@@ -1700,10 +1857,13 @@ function indexSyncStep() {
       st.added = (st.added || 0) + (r.added || 0);
       if (r.failed && r.failed.length) st.error = '部分照片加入失敗：' + r.failed.slice(0, 5).join(', ');
       i += batch.length;
+      st.remaining = adds.length - i;
+      beat();
     }
     st.remaining = adds.length - i;
     if (st.remaining > 0) {
-      setProp_('INDEX_SYNC', JSON.stringify(st));
+      delete st.stepAt;
+      beat();
       scheduleIndexSyncContinue_(1);
       return;
     }
@@ -1711,10 +1871,12 @@ function indexSyncStep() {
     setProp_('INDEX_PHOTO_COUNT', String(Object.keys(finalManifest.items || {}).length));
     setProp_('INDEX_LAST_UPDATED', new Date().toISOString());
     st.running = false; st.finishedAt = new Date().toISOString();
-    setProp_('INDEX_SYNC', JSON.stringify(st));
+    delete st.stepAt;
+    saveIndexSync_(st);
   } catch (err) {
     logError_('indexSyncStep', err);
     st.running = false; st.error = String(err && err.message || err);
-    setProp_('INDEX_SYNC', JSON.stringify(st));
-  } finally { lock.releaseLock(); }
+    delete st.stepAt;
+    saveIndexSync_(st);
+  }
 }

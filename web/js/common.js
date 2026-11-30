@@ -328,7 +328,11 @@
     };
   }
 
-  global.T = { esc: esc, $: $, $$: $$, el: el, fmtDate: fmtDate, fmtDateTime: fmtDateTime, pct: pct, sideZh: sideZh, toast: toast, errMsg: errMsg,
+  function indexStaleText(ix) {
+    return '更新在 ' + (fmtDateTime(ix.heartbeatAt || ix.startedAt) || '—') + ' 後就沒有進度（可能逾時或每日排程額度用完），已加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) + '；按「更新比對資料」會從目前進度接著做';
+  }
+
+  global.T = { esc: esc, $: $, $$: $$, el: el, fmtDate: fmtDate, fmtDateTime: fmtDateTime, pct: pct, sideZh: sideZh, toast: toast, errMsg: errMsg, indexStaleText: indexStaleText,
     placeholderSvg: placeholderSvg, imgBox: imgBox, api: api, Auth: Auth, login: login, logout: logout, requireLogin: requireLogin,
     renderHeader: renderHeader, openModal: openModal, lightbox: lightbox, confirmDialog: confirmDialog, iconX: iconX,
     compressPhoto: compressPhoto, toBase64: toBase64, preparePhoto: preparePhoto, chipSelect: chipSelect };

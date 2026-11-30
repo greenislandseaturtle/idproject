@@ -21,13 +21,14 @@
     $('#sIndexDate').textContent = dt ? dt.split(' ')[0] : '尚未更新';
     $('#sIndexInfo').innerHTML = (dt ? '<span class="num">' + dt.split(' ')[1] + '</span>・' : '') + '索引 <span class="num">' + (ix.indexedPhotos || 0) + '</span> 張照片';
     const btn = $('#syncBtn');
-    if (ix.running) {
+    if (ix.running && !ix.stale) {
       btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> 更新中…';
       $('#syncInfo').textContent = '已加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) + (ix.remaining != null ? '、剩餘 ' + ix.remaining : '') + (ix.error ? '・' + ix.error : '');
       if (!syncTimer) syncTimer = setInterval(pollSync, 8000);
     } else {
       btn.disabled = false; btn.textContent = '更新比對資料';
-      $('#syncInfo').textContent = ix.error ? '上次更新有錯誤：' + ix.error : (ix.finishedAt ? '上次更新完成：加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) : '依「納入比對索引」勾選結果重建索引');
+      $('#syncInfo').textContent = ix.stale ? T.indexStaleText(ix)
+        : ix.error ? '上次更新有錯誤：' + ix.error : (ix.finishedAt ? '上次更新完成：加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) : '依「納入比對索引」勾選結果重建索引');
       if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
     }
   }

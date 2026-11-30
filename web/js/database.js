@@ -150,10 +150,11 @@
 
   function renderSync(ix) {
     const dt = fmtDateTime(ix.lastUpdatedAt);
-    $('#syncInfo').textContent = '上次更新：' + (dt || '尚未更新') + '・目前索引 ' + (ix.indexedPhotos || 0) + ' 張照片' + (ix.running ? '・更新中（已加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) + '）' : '') + (ix.error ? '・' + ix.error : '');
-    $('#syncBtn').disabled = !!ix.running; $('#syncBtn').textContent = ix.running ? '更新中…' : '更新比對資料';
-    if (ix.running && !syncTimer) syncTimer = setInterval(async function () { try { renderSync(await api('admin_index_status')); } catch (e) { } }, 8000);
-    if (!ix.running && syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+    const busy = !!ix.running && !ix.stale;
+    $('#syncInfo').textContent = '上次更新：' + (dt || '尚未更新') + '・目前索引 ' + (ix.indexedPhotos || 0) + ' 張照片' + (busy ? '・更新中（已加入 ' + (ix.added || 0) + '、移除 ' + (ix.removed || 0) + '）' : '') + (ix.stale ? '・' + T.indexStaleText(ix) : ix.error ? '・' + ix.error : '');
+    $('#syncBtn').disabled = busy; $('#syncBtn').textContent = busy ? '更新中…' : '更新比對資料';
+    if (busy && !syncTimer) syncTimer = setInterval(async function () { try { renderSync(await api('admin_index_status')); } catch (e) { } }, 8000);
+    if (!busy && syncTimer) { clearInterval(syncTimer); syncTimer = null; }
   }
   $('#syncBtn').addEventListener('click', async function () {
     try { renderSync(await api('admin_index_sync')); toast('已開始更新比對資料'); } catch (e) { toast(errMsg(e.message), true); }
