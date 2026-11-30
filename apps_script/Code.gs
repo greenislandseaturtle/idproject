@@ -101,10 +101,12 @@ function isTrue_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
 
 function sanitizeInput_(str, maxLength) {
   if (str === null || str === undefined) return '';
-  let s = String(str).replace(/[\x00-\x1f\x7f]/g, '').replace(/[<>]/g, '').trim();
+  let s = noFormula_(String(str).replace(/[\x00-\x1f\x7f]/g, '').replace(/[<>]/g, '').trim());
   if (typeof maxLength === 'number' && s.length > maxLength) s = s.substring(0, maxLength);
   return s;
 }
+/** 去掉開頭的 = + - @：setValue/setValues/appendRow 會把 = 開頭的字串當公式執行（公式注入）。 */
+function noFormula_(s) { return String(s || '').replace(/^[=+\-@\s]+/, ''); }
 function sha256Hex_(s) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(s), Utilities.Charset.UTF_8)
     .map(function (b) { return ((b + 256) % 256).toString(16).padStart(2, '0'); }).join('');
@@ -514,6 +516,7 @@ function handleAdmin_(action, body, user) {
       case 'admin_delete_photo': return deletePhotoAdmin_(body, user);
       case 'admin_sheet_sync_preview': return ok_(sheetSyncPreview_());
       case 'admin_sheet_sync_apply': return sheetSyncApply_(body, user);
+      case 'admin_create_individual': return createIndividual_(body, user);
       case 'admin_update_individual': return updateIndividual_(body, user);
       case 'admin_add_photos': return addPhotosToIndividual_(body, user);
       case 'admin_index_sync': return ok_(startIndexSync_(user));
@@ -1181,6 +1184,25 @@ function deletePhotoAdmin_(body, user) {
     rec.sh.deleteRow(r.row);
     invalidatePublicCache_();
     return ok_({ deleted: fileId, indexRemoved: indexRemoved });
+  } finally { lock.releaseLock(); }
+}
+/** 研究員在模型資料庫直接建立個體（尚無照片）；照片之後由「新增其他照片」加入。 */
+function createIndividual_(body, user) {
+  const id = normalizeIndividualId_(body.individualId);
+  if (!id) return fail_('invalid_individual');
+  const species = resolveSpecies_(body.species, body.customSpecies);
+  if (!species) return fail_('invalid_input');
+  const nickname = sanitizeInput_(body.nickname, 30);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return fail_('busy');
+  try {
+    const ind = readIndividuals_();
+    // 個體清單沒有、但回報紀錄已用過的編號（例如 Sheet 手動改過）也視為已存在
+    const usedInRecords = readRecords_().rows.some(function (r) { return r.individual === id; });
+    if (ind.map[id] || usedInRecords) return fail_('individual_exists');
+    ind.sh.appendRow([id, nickname, species, '', new Date()]);
+    logAudit_(user.email, '', '新增個體 ' + id, '', JSON.stringify({ nickname: nickname, species: species }));
+    return ok_({ id: id, nickname: nickname, species: species });
   } finally { lock.releaseLock(); }
 }
 function updateIndividual_(body, user) {

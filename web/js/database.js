@@ -22,6 +22,32 @@
     });
   }
   $('#search').addEventListener('input', renderList);
+  $('#createBtn').addEventListener('click', createDialog);
+
+  function createDialog() {
+    const body = el('<div style="display:flex;flex-direction:column;gap:14px"><div style="font-size:13px;color:var(--muted)">建立後可在左右側按「新增其他照片」直接加入照片。</div>' +
+      '<div class="field"><div class="label">編號 <span class="req">*</span></div><input class="input input-block" id="cid" style="text-transform:uppercase" maxlength="30" placeholder="例如 TW00061"></div>' +
+      '<div class="field"><div class="label">暱稱</div><input class="input input-block" id="cnick" maxlength="30"></div>' +
+      '<div class="field"><div class="label">物種 <span class="req">*</span></div><div id="csp"></div></div>' +
+      '<div style="display:flex;gap:12px;justify-content:flex-end"><button class="btn btn-ghost" id="ccancel">取消</button><button class="btn btn-primary" id="cok">建立</button></div></div>');
+    const sp = chipSelect($('#csp', body), cfg.species, { allowOther: true, other: cfg.other, placeholder: '請輸入物種名稱', maxLength: 20 });
+    const m = openModal('新增個體', body, { small: true });
+    $('#cid', body).focus();
+    $('#ccancel', body).addEventListener('click', function () { m.close(); });
+    $('#cok', body).addEventListener('click', async function () {
+      const id = $('#cid', body).value.trim().toUpperCase(), s = sp.get();
+      if (!/^[A-Z0-9][A-Z0-9_-]{1,29}$/.test(id)) { toast(errMsg('invalid_individual'), true); return; }
+      if (individuals.some(function (i) { return i.id === id; })) { toast(errMsg('individual_exists'), true); return; }
+      if (!s.resolved) { toast('請選擇物種', true); return; }
+      const b = this; b.disabled = true; b.innerHTML = '<span class="spinner"></span> 建立中…';
+      try {
+        const r = await api('admin_create_individual', { individualId: id, nickname: $('#cnick', body).value.trim(), species: s.value, customSpecies: s.custom });
+        toast('已新增個體 ' + r.id); m.close();
+        $('#search').value = '';
+        await loadList(); openIndividual(r.id);
+      } catch (e) { toast(errMsg(e.message), true); b.disabled = false; b.textContent = '建立'; }
+    });
+  }
 
   async function openIndividual(id) {
     const main = $('#main'); main.innerHTML = '<div class="paper empty"><span class="spinner dark"></span></div>';

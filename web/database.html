@@ -13,7 +13,10 @@
   <main class="content">
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
       <div style="font-size:24px;font-weight:900;color:var(--navy)">綠島海龜模型資料庫</div>
-      <input class="input" id="search" placeholder="搜尋編號／暱稱" style="width:240px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <input class="input" id="search" placeholder="搜尋編號／暱稱" style="width:240px">
+        <button class="btn btn-primary btn-sm" id="createBtn">新增個體</button>
+      </div>
     </div>
     <div class="db-layout">
       <div class="paper db-list" id="indList"><div class="empty">載入中…</div></div>
