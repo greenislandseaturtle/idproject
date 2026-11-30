@@ -23,3 +23,7 @@ index/
 .DS_Store
 Thumbs.db
 .claude/
+
+# 說明文件 PDF（本機快照，不進公開 repo）
+/海龜辨識系統說明書.pdf
+/海龜辨識系統_海洋版頁面設計.pdf
