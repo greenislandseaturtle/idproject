@@ -211,19 +211,6 @@ function ensureIndividualFolders_(id) {
   getOrCreateChildFolder_(indFolder.getId(), id + '_L');
   getOrCreateChildFolder_(indFolder.getId(), id + '_R');
 }
-/** 資料庫/ 底下的個體資料夾與其子資料夾名稱：{ 資料夾名: { 子資料夾名: true } } */
-function scanIndividualFolders_(dbRootId) {
-  const out = {};
-  const it = DriveApp.getFolderById(dbRootId).getFolders();
-  while (it.hasNext()) {
-    const f = it.next();
-    if (f.isTrashed()) continue;
-    const subs = {}, sit = f.getFolders();
-    while (sit.hasNext()) { const s = sit.next(); if (!s.isTrashed()) subs[s.getName()] = true; }
-    if (!out[f.getName()]) out[f.getName()] = subs;
-  }
-  return out;
-}
 function getFileParentId_(fileId) {
   try {
     const parents = DriveApp.getFileById(fileId).getParents();
@@ -537,8 +524,8 @@ function handleAdmin_(action, body, user) {
       case 'admin_individual_photos': return ok_(getIndividualPhotosAdmin_(body.individualId));
       case 'admin_set_index': return locked_(function () { return setIndexFlag_(body, user); });
       case 'admin_delete_photo': return deletePhotoAdmin_(body, user);
-      case 'admin_sheet_sync_preview': return ok_(sheetSyncPreview_());
-      case 'admin_sheet_sync_apply': return sheetSyncApply_(body, user);
+      case 'admin_sheet_sync_preview': return typeof Drive === 'undefined' ? fail_('drive_service_disabled') : ok_(sheetSyncPreview_());
+      case 'admin_sheet_sync_apply': return typeof Drive === 'undefined' ? fail_('drive_service_disabled') : sheetSyncApply_(body, user);
       case 'admin_create_individual': return createIndividual_(body, user);
       case 'admin_update_individual': return locked_(function () { return updateIndividual_(body, user); });
       case 'admin_add_photos': return addPhotosToIndividual_(body, user);
@@ -1451,27 +1438,77 @@ function addPhotosToIndividual_(body, user) {
 // Sheet 為準：只處理狀態＝完成的列。每次都比對「Sheet 內容」與「Drive 實際狀態」，不記錄歷史，
 // 因此中斷後重跑即可補完。物種以「個體清單」為準。索引差異交給 indexSyncStep。
 
-/** 掃描資料夾樹：fileId → { file, name, parentId, chain(相對 root 的資料夾名稱), tree } */
-function scanFolderTree_(rootId, tree, out) {
-  (function walk(folder, chain, depth) {
-    const files = folder.getFiles();
-    while (files.hasNext()) {
-      const f = files.next();
-      out[f.getId()] = { file: f, name: f.getName(), parentId: folder.getId(), chain: chain, tree: tree };
-    }
+const FOLDER_MIME_ = 'application/vnd.google-apps.folder';
+
+/** 進階 Drive 服務（v3）分頁列出帳號看得到、不在垃圾桶的項目。每頁最多 1000 筆：用 DriveApp 逐資料夾、逐檔查詢，時間會隨照片數線性增加，終會超過 6 分鐘上限。 */
+function driveListAll_(q, fields) {
+  const out = [];
+  let pageToken = null;
+  do {
+    const res = Drive.Files.list({ q: q, fields: 'nextPageToken,incompleteSearch,files(' + fields + ')', pageSize: 1000, pageToken: pageToken });
+    if (res.incompleteSearch) throw new Error('drive_list_incomplete');
+    Array.prototype.push.apply(out, res.files || []);
+    pageToken = res.nextPageToken;
+  } while (pageToken);
+  return out;
+}
+
+/** 權限 ID 官方定義為不透明值，不能用 ID 判斷，只看 type。沒帶回 permissions（帳號不能分享該檔）回 null，之後逐張查。 */
+function accessFromPermissions_(perms) {
+  if (!perms) return null;
+  const anyone = perms.filter(function (p) { return p.type === 'anyone'; });
+  if (anyone.length) return anyone.some(function (p) { return p.allowFileDiscovery; }) ? 'ANYONE' : 'ANYONE_WITH_LINK';
+  return perms.some(function (p) { return p.type === 'domain'; }) ? 'DOMAIN' : 'PRIVATE';
+}
+function driveAppAccess_(file) {
+  const a = file.getSharingAccess(), A = DriveApp.Access;
+  return a === A.ANYONE_WITH_LINK ? 'ANYONE_WITH_LINK' : a === A.PRIVATE ? 'PRIVATE' : 'OTHER';
+}
+
+/**
+ * 一次取得同步要的 Drive 狀態（呼叫次數只隨項目數/1000 增加）：
+ * files＝資料庫／民眾回報樹內（根下最多三層資料夾）的檔案 { name, parentId, chain(相對 root 的資料夾名稱), tree, mimeType, size, access }；
+ * all＝帳號看得到的所有檔案（樹外的 tree='other'）；dbFolders＝資料庫/ 底下 { 個體資料夾名: { 子資料夾名: true } }。
+ */
+function scanDriveForSync_(dbRoot, reportsRoot) {
+  const children = {};
+  driveListAll_("mimeType = '" + FOLDER_MIME_ + "' and trashed = false", 'id,name,parents').forEach(function (f) {
+    (f.parents || []).forEach(function (p) { (children[p] = children[p] || []).push(f); });
+  });
+  const folderPos = {};
+  const walk = function (id, tree, chain, depth) {
+    folderPos[id] = { tree: tree, chain: chain };
     if (depth >= 3) return;
-    const subs = folder.getFolders();
-    while (subs.hasNext()) { const sub = subs.next(); walk(sub, chain.concat([sub.getName()]), depth + 1); }
-  })(DriveApp.getFolderById(rootId), [], 0);
+    (children[id] || []).forEach(function (sub) { walk(sub.id, tree, chain.concat([sub.name]), depth + 1); });
+  };
+  walk(dbRoot, 'db', [], 0);
+  walk(reportsRoot, 'reports', [], 0);
+
+  const dbFolders = {};
+  (children[dbRoot] || []).forEach(function (f) {
+    if (dbFolders[f.name]) return;
+    const subs = {};
+    (children[f.id] || []).forEach(function (s) { subs[s.name] = true; });
+    dbFolders[f.name] = subs;
+  });
+
+  const files = {}, all = {};
+  driveListAll_("mimeType != '" + FOLDER_MIME_ + "' and trashed = false", 'id,name,parents,mimeType,size,permissions(type,allowFileDiscovery)').forEach(function (f) {
+    const parents = f.parents || [];
+    const inTree = parents.filter(function (p) { return folderPos[p]; })[0];
+    const info = { name: f.name, parentId: inTree || parents[0] || '', chain: null, tree: 'other', mimeType: f.mimeType, size: Number(f.size || 0), access: accessFromPermissions_(f.permissions) };
+    all[f.id] = info;
+    if (inTree) files[f.id] = Object.assign({}, info, { chain: folderPos[inTree].chain, tree: folderPos[inTree].tree });
+  });
+  return { files: files, all: all, dbFolders: dbFolders };
 }
 
 function buildSheetSyncPlan_() {
   const rec = readRecords_();
   const ind = readIndividuals_();
   const dbRoot = folderId_('DATABASE'), reportsRoot = folderId_('REPORTS');
-  const files = {};
-  scanFolderTree_(dbRoot, 'db', files);
-  scanFolderTree_(reportsRoot, 'reports', files);
+  const scan = scanDriveForSync_(dbRoot, reportsRoot);
+  const files = scan.files;
 
   const referenced = {};
   rec.rows.forEach(function (r) { if (r.fileId) referenced[r.fileId] = true; });
@@ -1487,13 +1524,14 @@ function buildSheetSyncPlan_() {
     if (!r.side) return err('側別需為「左」或「右」');
     if (!validDate_(r.date)) return err('目擊日期格式需為 yyyy-MM-dd');
 
-    let info = files[r.fileId];
+    // 清單沒列到的才逐張確認：清單若漏列，不能直接當成照片不存在而刪列
+    let info = files[r.fileId] || scan.all[r.fileId];
     if (!info) {
       try {
         const f = DriveApp.getFileById(r.fileId);
         if (f.isTrashed()) throw new Error('trashed');
         const ps = f.getParents();
-        info = { file: f, name: f.getName(), parentId: ps.hasNext() ? ps.next().getId() : '', chain: null, tree: 'other' };
+        info = { name: f.getName(), parentId: ps.hasNext() ? ps.next().getId() : '', chain: null, tree: 'other', access: driveAppAccess_(f) };
       } catch (e) { removes.push(label); return; }
     }
 
@@ -1512,9 +1550,9 @@ function buildSheetSyncPlan_() {
     if (!inPlace) actions.push({ type: 'move', from: info.chain ? CONFIG.FOLDERS[info.tree === 'db' ? 'DATABASE' : 'REPORTS'] + '/' + info.chain.join('/') : '（其他位置）', to: CONFIG.FOLDERS.DATABASE + '/' + id + '/' + id + '_' + lr });
     else if (!nameOk) actions.push({ type: 'rename', from: info.name });
 
-    const access = info.file.getSharingAccess();
-    if (r.isPublic && access !== DriveApp.Access.ANYONE_WITH_LINK) actions.push({ type: 'share', to: '公開' });
-    if (!r.isPublic && access !== DriveApp.Access.PRIVATE) actions.push({ type: 'share', to: '不公開' });
+    const access = info.access || driveAppAccess_(DriveApp.getFileById(r.fileId));
+    if (r.isPublic && access !== 'ANYONE_WITH_LINK') actions.push({ type: 'share', to: '公開' });
+    if (!r.isPublic && access !== 'PRIVATE') actions.push({ type: 'share', to: '不公開' });
 
     if (actions.length) items.push(Object.assign(label, { individual: id, lr: lr, actions: actions, _info: info, _r: r }));
   });
@@ -1522,7 +1560,9 @@ function buildSheetSyncPlan_() {
   // 沒有紀錄的照片：在 資料庫/{編號}/{編號}_L|R/ 裡的視為「直接上傳到 Drive」，檢查通過就匯入；其他位置只列出
   const imports = [], importErrors = [], orphans = [];
   const today = fmt_(new Date(), 'yyyyMMdd');
-  Object.keys(files).forEach(function (fid) {
+  // files.list 不保證順序，固定排序讓預覽與套用的 fingerprint 一致
+  const sortKey = function (fid) { const f = files[fid]; return [f.tree].concat(f.chain, [f.name, fid]).join('\u0000'); };
+  Object.keys(files).map(function (fid) { return [sortKey(fid), fid]; }).sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }).map(function (x) { return x[1]; }).forEach(function (fid) {
     if (referenced[fid]) return;
     const f = files[fid];
     const entry = { fileId: fid, name: f.name, folder: CONFIG.FOLDERS[f.tree === 'db' ? 'DATABASE' : 'REPORTS'] + (f.chain.length ? '/' + f.chain.join('/') : ''), url: fileViewUrl_(fid) };
@@ -1535,7 +1575,7 @@ function buildSheetSyncPlan_() {
   const createList = Object.keys(creates).map(function (k) { return creates[k]; });
 
   // 個體清單（含本次將新建）的每個個體都要有 資料庫/{編號}/ 與 _L、_R
-  const dbFolders = scanIndividualFolders_(dbRoot);
+  const dbFolders = scan.dbFolders;
   const folders = [], keepNames = {};
   Object.keys(ind.map).concat(Object.keys(creates)).forEach(function (raw) {
     const id = normalizeIndividualId_(raw);
@@ -1572,8 +1612,8 @@ function importCheck_(f, indMap, creates, today) {
   const dt = new Date(y, mo - 1, d);
   if (y < 1980 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return '檔名日期不合法';
   if (ymd > today) return '檔名日期在未來';
-  if (CONFIG.ALLOWED_MIME_TYPES.indexOf(f.file.getMimeType()) === -1) return '不是支援的圖片格式（JPG／PNG／HEIC）';
-  if (f.file.getSize() > CONFIG.IMPORT_MAX_MB * 1024 * 1024) return '檔案超過 ' + CONFIG.IMPORT_MAX_MB + 'MB（比對服務下載上限），請縮小後重傳';
+  if (CONFIG.ALLOWED_MIME_TYPES.indexOf(f.mimeType) === -1) return '不是支援的圖片格式（JPG／PNG／HEIC）';
+  if (f.size > CONFIG.IMPORT_MAX_MB * 1024 * 1024) return '檔案超過 ' + CONFIG.IMPORT_MAX_MB + 'MB（比對服務下載上限），請縮小後重傳';
   const info = indMap[id] || creates[id];
   return {
     individual: id, lr: lr, side: lr === 'L' ? '左' : '右', species: info.species || '',
@@ -1667,8 +1707,9 @@ function sheetSyncApply_(body, user) {
             const ext = (info.name.match(/\.([a-z0-9]+)$/i) || [0, 'jpg'])[1].toLowerCase();
             seqCache[key] += 1;
             const newName = key + '_' + r.date.replace(/-/g, '') + '_' + String(seqCache[key]).padStart(2, '0') + '.' + ext;
-            if (a.type === 'move') info.file.moveTo(folder);
-            info.file.setName(newName);
+            const file = DriveApp.getFileById(r.fileId);
+            if (a.type === 'move') file.moveTo(folder);
+            file.setName(newName);
             sh.getRange(r.row, COL.PATH).setValue(CONFIG.FOLDERS.DATABASE + '/' + it.individual + '/' + key);
             if (a.type === 'move' && info.parentId && info.tree !== 'other') cleanupEmptyAncestors_(info.parentId, plan.roots[info.tree], info.tree === 'db' ? plan.keepNames : null);
             done[a.type]++;
