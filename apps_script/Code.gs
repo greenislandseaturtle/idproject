@@ -517,9 +517,9 @@ function handleUser_(action, body, user) {
       case 'user_upload': return uploadReport_(body, user);
       case 'user_group_status': return ok_(getGroupStatus_(body.groupIds, user));
       case 'user_my_records': return ok_(getMyRecords_(user));
-      case 'user_choose': return chooseCandidate_(body, user);
-      case 'user_set_public': return setGroupPublic_(body, user);
-      case 'user_delete_group': return deleteGroup_(body, user);
+      case 'user_choose': return locked_(function () { return chooseCandidate_(body, user); });
+      case 'user_set_public': return locked_(function () { return setGroupPublic_(body, user); });
+      case 'user_delete_group': return locked_(function () { return deleteGroup_(body, user); });
       default: return fail_('unknown_action');
     }
   } catch (err) { logError_(action, err); return fail_('internal_error'); }
@@ -531,16 +531,16 @@ function handleAdmin_(action, body, user) {
       case 'admin_dashboard': return ok_(getDashboard_());
       case 'admin_pending_list': return ok_(getPendingList_());
       case 'admin_group_detail': return ok_(getGroupDetail_(body.groupId));
-      case 'admin_review': return reviewGroup_(body, user);
+      case 'admin_review': return locked_(function () { return reviewGroup_(body, user); });
       case 'admin_recompare': return recompareGroup_(body, user);
       case 'admin_individuals': return ok_(listIndividualsAdmin_());
       case 'admin_individual_photos': return ok_(getIndividualPhotosAdmin_(body.individualId));
-      case 'admin_set_index': return setIndexFlag_(body, user);
+      case 'admin_set_index': return locked_(function () { return setIndexFlag_(body, user); });
       case 'admin_delete_photo': return deletePhotoAdmin_(body, user);
       case 'admin_sheet_sync_preview': return ok_(sheetSyncPreview_());
       case 'admin_sheet_sync_apply': return sheetSyncApply_(body, user);
       case 'admin_create_individual': return createIndividual_(body, user);
-      case 'admin_update_individual': return updateIndividual_(body, user);
+      case 'admin_update_individual': return locked_(function () { return updateIndividual_(body, user); });
       case 'admin_add_photos': return addPhotosToIndividual_(body, user);
       case 'admin_index_sync': return ok_(startIndexSync_(user));
       case 'admin_index_status': return ok_(indexSyncStatus_());
@@ -581,10 +581,13 @@ function lastRecordRow_(sh) {
  */
 function appendRecordRowsLocked_(sh, rowsData, createdFiles) {
   if (withScriptLock_(60000, function () { appendRecordRows_(sh, rowsData); }).ok) return true;
-  (createdFiles || []).forEach(function (f) {
+  trashFiles_(createdFiles);
+  return false;
+}
+function trashFiles_(files) {
+  (files || []).forEach(function (f) {
     try { f.setTrashed(true); } catch (err) { logError_('trash ' + f.getId(), err); }
   });
-  return false;
 }
 function appendRecordRows_(sh, rowsData) {
   const start = lastRecordRow_(sh) + 1;
@@ -596,6 +599,10 @@ function appendRecordRows_(sh, rowsData) {
 }
 /** 一次性維護：刪除「回報紀錄」中 FileID 為空的列（修正舊版把資料寫到第 1001 列之後的問題）。手動在編輯器執行。 */
 function removeBlankRecordRows() {
+  const r = withScriptLock_(60000, removeBlankRecordRowsLocked_);
+  return r.ok ? r.value : 'busy：有其他作業持鎖中，請稍後再執行';
+}
+function removeBlankRecordRowsLocked_() {
   const sh = getSheet_(CONFIG.SHEETS.RECORDS);
   const last = sh.getLastRow();
   if (last < 2) return 'nothing';
@@ -944,6 +951,15 @@ function processPendingCompares() {
   if (i < queue.length) scheduleCompareRun_();
 }
 
+/**
+ * 依列號讀寫 Sheet 的動作整段持鎖：讀表到寫入之間，其他執行刪列造成的位移會讓寫入落到別列。
+ * 刪列、新增列、異動紀錄的批次寫入都在鎖內，所以這段期間列號不會變（研究員手動在 Sheet 刪列除外）。
+ */
+function locked_(fn) {
+  const r = withScriptLock_(30000, fn);
+  return r.ok ? r.value : fail_('busy');
+}
+
 /** 持 script lock 執行 fn，等不到鎖回 {ok:false}。放鎖前先 flush，下一個拿到鎖的才讀得到剛寫的內容。 */
 function withScriptLock_(waitMs, fn) {
   const lock = LockService.getScriptLock();
@@ -1246,12 +1262,14 @@ function recompareGroup_(body, user) {
       if (l.status === STATUS.FAILED || l.status === STATUS.COMPARING) rec.sh.getRange(l.row, COL.STATUS).setValue(STATUS.AWAITING);
       n++;
     });
-    if (n) clearCompareMark_(gid);
+    if (n) {
+      clearCompareMark_(gid);
+      logAudit_(user.email, gid, '重新比對', '', cands.map(function (c) { return c.id; }).join(','));
+    }
     return n;
   });
   if (!w.ok) return fail_('busy');
   if (!w.value) return fail_('not_found');
-  logAudit_(user.email, gid, '重新比對', '', cands.map(function (c) { return c.id; }).join(','));
   const ind = readIndividuals_();
   return ok_({ candidates: decorateCandidates_(cands, ind.map, buildSampleMap_(rec.rows)) });
 }
@@ -1417,10 +1435,16 @@ function addPhotosToIndividual_(body, user) {
     row[COL.EMAIL - 1] = user.email; row[COL.PATH - 1] = CONFIG.FOLDERS.REPORTS;
     rowsData.push(row);
   });
-  if (!appendRecordRowsLocked_(sh, rowsData, created)) return fail_('busy');
-  const rows = readRecords_().rows.filter(function (r) { return r.groupId === groupId; });
-  completeGroup_(sh, rows, id, body.includeIndex !== false, '', user.email);
-  return ok_({ groupId: groupId, individual: id, added: rows.length });
+  // 寫入、重讀列號、入庫在同一段鎖內，入庫寫回的列號才不會被其他刪列打亂
+  const w = withScriptLock_(60000, function () {
+    appendRecordRows_(sh, rowsData);
+    SpreadsheetApp.flush();
+    const rows = readRecords_().rows.filter(function (r) { return r.groupId === groupId; });
+    completeGroup_(sh, rows, id, body.includeIndex !== false, '', user.email);
+    return rows.length;
+  });
+  if (!w.ok) { trashFiles_(created); return fail_('busy'); }
+  return ok_({ groupId: groupId, individual: id, added: w.value });
 }
 
 // ====================== 依 Sheet 同步 ======================
